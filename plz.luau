@@ -205,7 +205,11 @@ local function allocation_from_id(id: number)
 end
 
 local function get_instance(ctx: PenCtx, allocation: Allocation<any>, offset: number): Instance & {}
-	assert(offset < CHUNK_SIZE, `Offset > CHUNK_SIZE ({CHUNK_SIZE})`)
+	-- not assert(): its message would be built on every call, and this is called several times a node
+	if offset >= CHUNK_SIZE then
+		error(`Offset > CHUNK_SIZE ({CHUNK_SIZE})`)
+	end
+
 	local id = get_id(allocation, offset)
 	local match = ctx.pool[id]
 
@@ -282,7 +286,9 @@ local function apply(ctx: PenCtx): number
 			if typeof(value) == "table" then
                 local reference_offset = ctx.references[value]
                 assert(reference_offset)
-				assert(value._allocation, `missing allocation! {key} {reference_offset}`)
+				if not value._allocation then
+					error(`missing allocation! {key} {reference_offset}`)
+				end
 
 				if defaults[key] == nil then
 					defaults[key] = nullable(instance[key])
