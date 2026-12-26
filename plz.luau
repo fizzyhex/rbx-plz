@@ -8,147 +8,10 @@ local plz = {}
 const RunService = game:GetService("RunService")
 const STEP_SIGNAL = RunService:IsServer() and RunService.Heartbeat or RunService.RenderStepped
 
-local evy = {}
-
 -- plz.changed keys: "changed:Text" <-> "Text". ':' can't appear in a property name
 local changed_keys: { [string]: string } = {}
 local changed_properties: { [string]: string } = {}
 
-export type EvyContext = {
-	-- { [Instance]: { [event_name: string]: { pack() } } }
-	mapping: { [Instance]: { [string]: { any } } },
-	-- { [Instance]: { [event_name: string]: RBXScriptConnection } }
-	connections: { [Instance]: { [string]: RBXScriptConnection } },
-	-- { [Instance]: { [event_name: string]: true } }
-	accessed_this_frame: { [Instance]: { [string]: true } },
-	-- cleared every frame
-	listeners: { [Instance]: { [string]: { (...any) -> () } } },
-	-- last value plz wrote or reported, for properties with plz.changed listeners
-	known: { [Instance]: { [string]: any } },
-}
-
-do
-	function evy.context()
-		local new_context: EvyContext = {
-			mapping = {},
-			connections = {},
-			accessed_this_frame = {},
-			listeners = {},
-			known = {},
-		}
-
-		return new_context
-	end
-
-	function evy.touch(ctx: EvyContext, instance: Instance, event: string)
-		ctx.accessed_this_frame[instance] = ctx.accessed_this_frame[instance] or {}
-		ctx.accessed_this_frame[instance][event] = true
-
-		ctx.mapping[instance] = ctx.mapping[instance] or {}
-
-		if ctx.mapping[instance][event] then
-			return
-		end
-
-		ctx.connections[instance] = ctx.connections[instance] or {}
-		ctx.listeners[instance] = ctx.listeners[instance] or {}
-		ctx.listeners[instance][event] = ctx.listeners[instance][event] or {}
-
-		evy.collect(ctx, instance, event)
-	end
-
-	function evy.collect(ctx: EvyContext, instance: Instance, event: string)
-		if ctx.connections[instance][event] then
-			return -- don't register twice
-		end
-		
-		local packs = {}
-		--print(`connecting to {instance}.{event}`)
-
-		local property = changed_properties[event]
-
-		if property then
-			local target = instance :: any
-			-- throws for a bad property name before anything is recorded
-			local signal = instance:GetPropertyChangedSignal(property)
-			local known = ctx.known[instance] or {}
-			ctx.known[instance] = known
-			known[property] = target[property]
-
-			ctx.connections[instance][event] = signal:Connect(function()
-				local value = target[property]
-
-				-- plz's own writes echoing back, or a value already reported
-				if value == known[property] then
-					return
-				end
-
-				known[property] = value
-				table.insert(packs, table.pack(value))
-			end)
-		else
-			local signal = (instance :: Instance & { [string]: unknown })[event]
-			assert(typeof(signal) == "RBXScriptSignal")
-
-			ctx.connections[instance][event] = (signal::any):Connect(function(...)
-				table.insert(packs, table.pack(...))
-			end)
-		end
-
-		-- recorded last, so a bad event name throws again next frame instead of going quiet
-		ctx.mapping[instance][event] = packs
-	end
-
-	function evy.add_listener(ctx: EvyContext, instance: Instance, event: string, callback: (...any) -> ())
-		table.insert(ctx.listeners[instance][event], callback)
-	end
-
-	function evy.flush(ctx: EvyContext, complete: boolean)
-		for instance, event_pack_map in ctx.mapping do
-			local access_grants = ctx.accessed_this_frame[instance]
-
-			if not next(access_grants) then
-				if not complete then
-					-- the frame failed before reaching this instance; keep it for the next one
-					continue
-				end
-
-				ctx.mapping[instance] = nil
-				ctx.listeners[instance] = nil
-				
-				for _, connection in ctx.connections[instance] do
-					--print(`disconnecting an event from {instance}`)
-					connection:Disconnect()
-				end
-
-				ctx.known[instance] = nil
-				ctx.accessed_this_frame[instance] = nil
-				ctx.connections[instance] = nil
-				continue
-			end
-
-			table.clear(ctx.accessed_this_frame[instance])
-
-			-- future: we could clean-up non-accessed keys here too, but the use-case is narrow.
-
-			for event_name, packs in event_pack_map do
-				for _, listener in ctx.listeners[instance][event_name] do
-					for _, pack in packs do
-						listener(table.unpack(pack, pack.n))
-					end
-				end
-
-				table.clear(ctx.listeners[instance][event_name])
-				table.clear(packs)
-			end
-		end
-	end
-end
-
-local templates: { Instance } = {}
-local changes: { [number]: { [string]: { any } } } = {}
-
-const CHUNK_SIZE = 10000
 local latest_allocation = 0
 
 type Allocation<T = any> = { read _T: T }
@@ -156,9 +19,43 @@ type Unpack<T> = index<T, "_T">
 
 type EventKey<T...> = { _is_event_key: true, _listener: (T...) -> () }
 
+-- a prefab, and the values its clones start with, learnt as properties are first written
+type Template = { instance: Instance, defaults: { [string]: any } }
+
+-- one signal of a slot's instance, connected for as long as the slot's drawn with a listener on it
+type Listening = {
+	connection: RBXScriptConnection,
+	-- this frame's listener, and which frame that is
+	callback: (...any) -> (),
+	frame: number,
+}
+
+-- a slot's children made from one allocation, in the order they're queued
+type Group = { slots: { Slot }, count: number, frame: number }
+
+--[[
+	An instance, and the place in the tree it's kept for: the nth node of its
+	allocation under its parent. Nodes find the same slot every frame however
+	many others come and go elsewhere.
+]]
+type Slot = {
+	instance: Instance & {},
+	template: Template,
+	parent: Slot?, -- nil for the pen's root
+	groups: { [any]: Group },
+	-- what's written to the instance; a node reference as the instance it was
+	last: { [string]: any },
+	size: number, -- how many keys last has
+	frame: number, -- when it was last drawn
+	listening: { [string]: Listening }?,
+	-- last value plz wrote or reported, for properties with plz.changed listeners
+	known: { [string]: any }?,
+}
+
 export type Pen = {
 	render: (self: Pen) -> number,
 	destroy: (self: Pen) -> (),
+	pending: (self: Pen) -> boolean,
 	node: <T>(self: Pen, allocation: Allocation<T>) -> Node<T>,
 	instance: <T>(self: Pen, node: { read _allocation: Allocation<T> }) -> T,
 }
@@ -170,191 +67,387 @@ export type Node<T=Instance, A...=...unknown> = T & {
 }
 
 export type PenCtx = {
-	-- this pen's instances by slot id; pens share allocations, not instances
-	pool: { [number]: Instance & {} },
-    last_changes: { [number]: { [string]: true } },
+	root: Slot,
+	frame: number,
 	queue: { Node },
-	dirty: { [Instance & {}]: number },
-	references: { [Node]: number },
-	free_elements: {Node},
-	event_context: EvyContext
+	queued: { [Node]: true },
+	-- the slots found so far for this frame's nodes, and for how many of the queue
+	slots: { [Node]: Slot },
+	resolved: number,
+	-- the slots drawn as of the last frame
+	live: { Slot },
+	-- signals that fired since the last render, oldest first
+	fired: { { listening: Listening, arguments: { [number]: any, n: number } } },
+	free_elements: { Node },
 }
+
+local templates: { [any]: Template } = {}
 
 local pen = {}
 pen.__index = pen
 
+-- stands for nil in a template's defaults
 local NULL = newproxy(true)
 getmetatable(NULL).__tostring = function()
 	return "NULL"
 end
 
-local function nullable<T>(x: T): T?
-	return if x == nil then NULL else x
+local function new_slot(allocation: Allocation<any>, parent: Slot): Slot
+	local template = templates[allocation]
+
+	return {
+		instance = Instance.fromExisting(template.instance) :: any,
+		template = template,
+		parent = parent,
+		groups = {},
+		last = {},
+		size = 0,
+		frame = 0,
+		listening = nil,
+		known = nil,
+	}
 end
 
-local function unpack_nullable<T>(x: T): T?
-	return if x == NULL then nil else x
+local function new_root(): Slot
+	return { groups = {} } :: any
 end
 
-local function get_id(allocation: Allocation<any>, offset: number)
-    return allocation :: Unpack<Allocation> + offset
-end
+-- finds the slots of the queue's nodes, in order, as far as `node`
+local function resolve(ctx: PenCtx, node: Node): Slot
+	local slots, queue, frame = ctx.slots, ctx.queue, ctx.frame
 
-local function allocation_from_id(id: number)
-	return id - id % CHUNK_SIZE
-end
+	local function place(element: Node): Slot
+		local parent_node = (element :: any).Parent
+		local parent = ctx.root
 
-local function get_instance(ctx: PenCtx, allocation: Allocation<any>, offset: number): Instance & {}
-	-- not assert(): its message would be built on every call, and this is called several times a node
-	if offset >= CHUNK_SIZE then
-		error(`Offset > CHUNK_SIZE ({CHUNK_SIZE})`)
+		if type(parent_node) == "table" and ctx.queued[parent_node] then
+			parent = slots[parent_node]
+
+			if not parent then
+				-- its parent was queued after it, or it's its own ancestor, which Roblox will complain about
+				slots[element] = ctx.root
+				parent = place(parent_node)
+				slots[element] = nil :: any
+			end
+		end
+
+		local allocation = element._allocation
+		local group = parent.groups[allocation]
+
+		if not group then
+			group = { slots = {}, count = 0, frame = frame }
+			parent.groups[allocation] = group
+		elseif group.frame ~= frame then
+			group.frame = frame
+			group.count = 0
+		end
+
+		local count = group.count + 1
+		group.count = count
+		local slot = group.slots[count]
+
+		if not slot then
+			slot = new_slot(allocation, parent)
+			group.slots[count] = slot
+		end
+
+		slots[element] = slot
+		return slot
 	end
 
-	local id = get_id(allocation, offset)
-	local match = ctx.pool[id]
+	while not slots[node] do
+		ctx.resolved += 1
+		local element = queue[ctx.resolved]
 
-	if not match then
-		local new = Instance.fromExisting(templates[allocation :: Unpack<Allocation>])
-		ctx.pool[id] = new
-		return new
+		if not slots[element] then
+			place(element)
+		end
 	end
 
-	return match
-end
-
-local function get_defaults_entry(allocation: Allocation<any> | number)
-	local id = allocation :: Unpack<Allocation>
-	local match = changes[id]
-
-	if not match then
-		changes[id] = {}
-		return changes[id]
-	end
-
-	return match
+	return slots[node]
 end
 
 function pen.node<T>(ctx: PenCtx, allocation: Allocation<T>, hook): Node<T>
 	local element = table.remove(ctx.free_elements) or {} :: Node<T>
- 	element._allocation = allocation
+	element._allocation = allocation
 	table.insert(ctx.queue, element)
-	ctx.references[element] = #ctx.queue
+	ctx.queued[element] = true
 	return element
 end
 
 --[=[
 	Returns the instance a node renders to this frame, as of the last render.
 	Use it to read properties or call methods. Avoid writing properties plz
-	doesn't manage, since the instance is reused by other nodes later. The node
-	can sit on a different instance next frame, so look it up each frame.
+	doesn't manage, since the instance is reused by other nodes later. Set the
+	node's Parent first: that's part of what picks its instance.
 ]=]
 function pen.instance<T>(ctx: PenCtx, node: Node<T>): T
-	local offset = ctx.references[node]
-	assert(offset, "node isn't queued in this pen this frame")
-	return get_instance(ctx, node._allocation, offset) :: any
+	assert(ctx.queued[node], "node isn't queued in this pen this frame")
+	return resolve(ctx, node).instance :: any
+end
+
+--[=[
+	Whether anything a node listened for has happened since the last render,
+	which delivers it. A UI that's otherwise unchanged can go undrawn till then.
+]=]
+function pen.pending(ctx: PenCtx): boolean
+	return #ctx.fired > 0
+end
+
+local function listen(ctx: PenCtx, slot: Slot, event: string, callback: (...any) -> ())
+	local all = slot.listening
+
+	if not all then
+		all = {}
+		slot.listening = all
+	end
+
+	local listening = (all :: { [string]: Listening })[event]
+
+	if listening then
+		listening.callback = callback
+		listening.frame = ctx.frame
+		return
+	end
+
+	local instance = slot.instance :: any
+	local fired = ctx.fired
+	local property = changed_properties[event]
+	listening = { callback = callback, frame = ctx.frame } :: any
+
+	if property then
+		-- throws for a bad property name before anything is recorded
+		local signal = instance:GetPropertyChangedSignal(property)
+		local known = slot.known or {}
+		slot.known = known
+		known[property] = instance[property]
+
+		listening.connection = signal:Connect(function()
+			local value = instance[property]
+
+			-- plz's own writes echoing back, or a value already reported
+			if value == known[property] then
+				return
+			end
+
+			known[property] = value
+			table.insert(fired, { listening = listening, arguments = table.pack(value) })
+		end)
+	else
+		local signal = instance[event]
+		assert(typeof(signal) == "RBXScriptSignal")
+
+		listening.connection = signal:Connect(function(...)
+			table.insert(fired, { listening = listening, arguments = table.pack(...) })
+		end)
+	end
+
+	-- recorded last, so a bad event name throws again next frame instead of going quiet
+	(all :: { [string]: Listening })[event] = listening
+end
+
+local function unlisten(slot: Slot)
+	for _, listening in slot.listening :: { [string]: Listening } do
+		listening.connection:Disconnect()
+	end
+
+	slot.listening = nil
+	slot.known = nil
+end
+
+-- delivers what fired to this frame's listeners, in the order it happened
+local function flush(ctx: PenCtx, frame: number, complete: boolean)
+	local fired = ctx.fired
+
+	if #fired == 0 then
+		return
+	end
+
+	local delivering = table.clone(fired)
+	table.clear(fired)
+
+	if not complete then
+		-- the frame failed before reaching these; keep them for the next one
+		for _, event in delivering do
+			if event.listening.frame ~= frame then
+				table.insert(fired, event)
+			end
+		end
+	end
+
+	for _, event in delivering do
+		if event.listening.frame == frame then
+			event.listening.callback(table.unpack(event.arguments, 1, event.arguments.n))
+		end
+	end
+end
+
+-- puts a property back to the prefab's
+local function restore(slot: Slot, key: string)
+	local value = slot.template.defaults[key]
+
+	if value == NULL then
+		value = nil
+	end
+
+	if slot.known then
+		slot.known[key] = value
+	end
+
+	(slot.instance :: any)[key] = value
+	slot.last[key] = nil
+	slot.size -= 1
+end
+
+--[[
+	Takes a slot that isn't drawn out of the tree. The rest of what's written
+	to it stays, for it to come back cheaply; with no parent to lose, it's all
+	put back instead.
+]]
+local function detach(slot: Slot)
+	if slot.last.Parent ~= nil and slot.template.defaults.Parent == NULL then
+		restore(slot, "Parent")
+		return
+	end
+
+	for key in slot.last do
+		restore(slot, key)
+	end
 end
 
 local function apply(ctx: PenCtx): number
 	local updates = 0
-	local updated = {}
+	local frame = ctx.frame
+	local slots = ctx.slots
+	local queued = ctx.queued
+	local live = ctx.live
 
-	for offset, element in ctx.queue do
-		local id = get_id(element._allocation, offset)
-		local instance = get_instance(ctx, element._allocation, offset)
-		local defaults = get_defaults_entry(element._allocation)
-        local last = ctx.last_changes[id] or {} :: keyof<index<PenCtx, "last_changes">>
+	for _, element in ctx.queue do
+		if not slots[element] then
+			resolve(ctx, element)
+		end
+	end
 
-		-- tracked before writing, so a write that throws can't leave untracked properties behind
-		ctx.dirty[instance] = id :: Unpack<Allocation>
-		ctx.last_changes[id] = last
-		-- only set for instances with plz.changed listeners
-		local known = ctx.event_context.known[instance]
+	local drawn = table.create(#ctx.queue)
+	local returning: { Slot } = {}
+
+	for index, element in ctx.queue do
+		local slot = slots[element]
+		local instance = slot.instance :: any
+		local last = slot.last
+		local defaults = slot.template.defaults
+		-- only set for slots with plz.changed listeners
+		local known = slot.known
+		local listens = false
+		local properties = 0
+
+		if slot.frame ~= frame - 1 then
+			table.insert(returning, slot)
+			-- tracked before writing, so a write that throws can't leave it behind undrawn
+			table.insert(live, slot)
+		end
+
+		slot.frame = frame
+		drawn[index] = slot
 
 		for key, value in element :: Node<any> do
 			if key == "_allocation" then
 				continue
 			end
 
-			if value == unpack_nullable(last[key]) then
+			local written = last[key]
+
+			if value == written then
 				-- save the roblox api c boundary trip
+				properties += 1
 				continue
 			end
 
-			-- this means that all tables are treated as references.
-			-- that's OK, because the user should never be adding a table to
-			-- a node otherwise
-			if typeof(value) == "table" then
-                local reference_offset = ctx.references[value]
-                assert(reference_offset)
-				if not value._allocation then
-					error(`missing allocation! {key} {reference_offset}`)
-				end
+			local kind = type(value)
 
-				if defaults[key] == nil then
-					defaults[key] = nullable(instance[key])
-					--print(`learnt a new default for {key}`, defaults[key])
-				end
-
-				local resolution = get_instance(ctx, value._allocation, reference_offset)
-
-				if last[key] ~= resolution then
-					if known then
-						known[key] = resolution
-					end
-
-					instance[key] = resolution
-					last[key] = resolution
-					updates += 1
-				end
-			elseif typeof(value) == "function" then
-				evy.touch(ctx.event_context, instance, key)
-				evy.add_listener(ctx.event_context, instance, key, value)
-				known = ctx.event_context.known[instance]
+			if kind == "function" then
+				listen(ctx, slot, key, value)
+				known = slot.known
+				listens = true
 				continue
-            else
-				if defaults[key] == nil then
-					defaults[key] = nullable(instance[key])
-					--print(`learnt a new default for {key}`, defaults[key])
-				end
+			elseif kind == "table" then
+				-- this means that all tables are treated as references.
+				-- that's OK, because the user should never be adding a table to
+				-- a node otherwise
+				assert(queued[value], "a node was given a table that isn't one of this frame's nodes")
+				value = slots[value].instance
 
-				if known then
-					known[key] = value
+				if value == written then
+					properties += 1
+					continue
 				end
+			end
 
-                instance[key] = value
-				last[key] = nullable(value)
-				updates += 1
+			if defaults[key] == nil then
+				local default = instance[key]
+				defaults[key] = if default == nil then NULL else default
+				--print(`learnt a new default for {key}`, defaults[key])
+			end
+
+			if known then
+				known[key] = value
+			end
+
+			instance[key] = value
+
+			if written == nil then
+				slot.size += 1
+			end
+
+			last[key] = value
+			properties += 1
+			updates += 1
+		end
+
+		if slot.size > properties then
+			for key in last do
+				if (element :: Node<unknown> & {})[key] == nil then
+					restore(slot, key)
+				end
 			end
 		end
 
-		updated[instance] = true
-
-        for key, value in last do
-			if (element :: Node<unknown> & {})[key] == nil and defaults[key] ~= nil then
-				if known then
-					known[key] = unpack_nullable(defaults[key])
-				end
-
-				instance[key] = unpack_nullable(defaults[key])
-				last[key] = nil
-			end
-        end
-	end
-
-	for instance, id in ctx.dirty do
-		local allocation = allocation_from_id(id)
-
-		if updated[instance] == nil then
-			-- restore all defaults
-			for key, value in get_defaults_entry(allocation) do
-				instance[key] = unpack_nullable(value)
-			end
-
-			ctx.dirty[instance] = nil
-			ctx.last_changes[id] = nil
+		if slot.listening and not listens then
+			unlisten(slot)
 		end
 	end
 
+	-- what isn't drawn any more: only the topmost of it comes out of the tree
+	for _, slot in if #live > #drawn then live else {} do
+		if slot.frame == frame then
+			continue
+		end
+
+		if slot.listening then
+			unlisten(slot)
+		end
+
+		local parent = slot.parent :: Slot
+
+		if parent == ctx.root or parent.frame == frame then
+			detach(slot)
+		end
+	end
+
+	-- a slot that's back may still hold children that aren't
+	for _, slot in returning do
+		for _, group in slot.groups do
+			for index = (if group.frame == frame then group.count else 0) + 1, #group.slots do
+				local child = group.slots[index]
+
+				if child.last.Parent ~= nil then
+					detach(child)
+				end
+			end
+		end
+	end
+
+	ctx.live = drawn
 	return updates
 end
 
@@ -363,22 +456,40 @@ function pen.render(ctx: PenCtx)
 
 	-- recycle the frame even if a write threw, otherwise its nodes stay queued
 	-- and every later frame repeats the failing write
-	for index = 1, #ctx.queue do
-		local element = ctx.queue[index]
+	for _, element in ctx.queue do
 		table.clear(element)
 		table.insert(ctx.free_elements, element)
 	end
 
 	table.clear(ctx.queue)
-	table.clear(ctx.references)
+	table.clear(ctx.queued)
+	table.clear(ctx.slots)
+	ctx.resolved = 0
 
-	evy.flush(ctx.event_context, ok)
+	local frame = ctx.frame
+	ctx.frame += 1
+	local delivered, message = xpcall(flush, debug.traceback, ctx, frame, ok)
 
 	if not ok then
 		error(updates, 0)
+	elseif not delivered then
+		error(message, 0)
 	end
 
 	return updates
+end
+
+local function destroy_slots(slot: Slot)
+	for _, group in slot.groups do
+		for _, child in group.slots do
+			if child.listening then
+				unlisten(child)
+			end
+
+			destroy_slots(child)
+			child.instance:Destroy()
+		end
+	end
 end
 
 --[=[
@@ -386,47 +497,38 @@ end
 	afterwards starts from scratch.
 ]=]
 function pen.destroy(ctx: PenCtx)
-	for _, connections in ctx.event_context.connections do
-		for _, connection in connections do
-			connection:Disconnect()
-		end
-	end
-
-	for _, instance in ctx.pool do
-		instance:Destroy()
-	end
-
-	table.clear(ctx.pool)
-	table.clear(ctx.dirty)
-	table.clear(ctx.last_changes)
-	ctx.event_context = evy.context()
+	destroy_slots(ctx.root)
+	ctx.root = new_root()
+	ctx.live = {}
+	table.clear(ctx.slots)
+	table.clear(ctx.fired)
+	ctx.resolved = 0
 end
 
-assert(allocation_from_id(CHUNK_SIZE) == CHUNK_SIZE)
-assert(allocation_from_id(CHUNK_SIZE * 2) == CHUNK_SIZE * 2)
-assert(allocation_from_id((CHUNK_SIZE * 2) + math.floor(CHUNK_SIZE / 2)) == CHUNK_SIZE * 2)
-
 function plz.pen()
-    local ctx: PenCtx = {
-        pool = {},
-        last_changes = {},
-        queue = {},
-		dirty = {},
-		references = {},
-		free_elements = table.create(500) :: index<PenCtx, "free_elements">,
-		event_context = evy.context(),
-    }
+	local ctx: PenCtx = {
+		root = new_root(),
+		frame = 1,
+		queue = {},
+		queued = {},
+		slots = {},
+		resolved = 0,
+		live = {},
+		fired = {},
+		free_elements = {},
+	}
 
-    return setmetatable(ctx, pen) :: Pen
+	return setmetatable(ctx, pen) :: Pen
 end
 
 --[=[
-	Creates a spot for the provided Instance in the pool.
+	Lets nodes be made from the provided Instance.
 ]=]
 function plz.allocate<T>(instance: T & Instance)
-	latest_allocation += CHUNK_SIZE
-	templates[latest_allocation] = instance
-	return (latest_allocation :: any) :: Allocation<T>
+	latest_allocation += 1
+	local allocation = (latest_allocation :: any) :: Allocation<T>
+	templates[allocation] = { instance = instance, defaults = {} }
+	return allocation
 end
 
 function plz.event<T...>(node: Node, key: RBXScriptSignal<T...>, fn: (T...) -> ())
